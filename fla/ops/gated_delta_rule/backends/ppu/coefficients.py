@@ -5,13 +5,53 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import torch
 import triton
+import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.ppu import PPUAIUSharedLayout, PPUMMADistributedLayout
 from triton.experimental.gluon.language.ppu.ppu0015 import aiu, async_copy, mma_v2
 
-from fla.ops.gated_delta_rule.backends.ppu.tuning import gdn_autotune
+
+@triton.jit(do_not_specialize=['T'])
+def _preprocess_kernel(q, k, g, qn, kn, qr, kr, gp, T, H: tl.constexpr, HV: tl.constexpr):
+    ci = tl.program_id(0).to(tl.int64)
+    bh = tl.program_id(1).to(tl.int64)
+    batch, head = bh // H, bh % H
+    bos = batch * T
+    tt = ci * 32 + tl.arange(0, 32)
+    kk = tl.arange(0, 128)
+    offsets = ((bos + tt[:, None]) * H + head) * 128 + kk[None, :]
+    qv = tl.load(q + offsets, mask=tt[:, None] < T, other=0).to(tl.float32)
+    qrs = 1. / tl.sqrt(tl.sum(qv * qv, axis=1) + 1e-6)
+    tl.store(qn + offsets, qv * qrs[:, None], mask=tt[:, None] < T)
+    tl.store(qr + (bos + tt) * H + head, qrs, mask=tt < T)
+    kv = tl.load(k + offsets, mask=tt[:, None] < T, other=0).to(tl.float32)
+    krs = 1. / tl.sqrt(tl.sum(kv * kv, axis=1) + 1e-6)
+    tl.store(kn + offsets, kv * krs[:, None], mask=tt[:, None] < T)
+    tl.store(kr + (bos + tt) * H + head, krs, mask=tt < T)
+    G: tl.constexpr = HV // H
+    group = tl.arange(0, 2 if G == 2 else 4)
+    gates = tl.load(g + (bos + tt[:, None]) * HV + head * G + group[None, :],
+                    mask=(tt[:, None] < T) & (group[None, :] < G), other=0)
+    prefixes = tl.cumsum(gates, axis=0) * 1.4426950408889634
+    tl.store(gp + (bos + tt[:, None]) * HV + head * G + group[None, :], prefixes,
+             mask=(tt[:, None] < T) & (group[None, :] < G))
+
+
+def preprocess(q, k, g):
+    batch, length, heads, _ = q.shape
+    hv = g.shape[2]
+    assert hv in (2 * heads, 3 * heads)
+    qn, kn = torch.empty_like(q), torch.empty_like(k)
+    qr = torch.empty((batch * length * heads,), device=q.device, dtype=torch.float32)
+    kr = torch.empty_like(qr)
+    gp = torch.empty_like(g)
+    _preprocess_kernel[(triton.cdiv(length, 32), batch * heads)](
+        q, k, g, qn, kn, qr, kr, gp, length, heads, hv, num_warps=4, num_stages=2,
+    )
+    return qn, qr, kn, kr, gp
 
 
 @gluon.jit
@@ -44,33 +84,16 @@ def _load_gates(beta, gp, bos, t0r, t1r, t0c, t1c, hv, T, HV: gl.constexpr):
     return b0i, b1i, g0c, g1c, g0r, g1r
 
 
-@gdn_autotune(
-    configs=[triton.Config({}, num_warps=nw, num_stages=2) for nw in (1, 2)],
-    key=['H', 'HV'],
-)
 @triton.heuristics({'X_LAYOUT': lambda a: PPUAIUSharedLayout.get_default_for(a['num_warps'], [16, 128], 16, 2)})
 @gluon.jit(do_not_specialize=['T'])
-def _coefficients_kernel(q, k, beta, gp, scores, a, v, w, u, T, cu_seqlens, indices, H: gl.constexpr, HV: gl.constexpr,
+def _coefficients_kernel(q, k, beta, gp, scores, a, v, w, u, T, H: gl.constexpr, HV: gl.constexpr,
                          X_LAYOUT: gl.constexpr):
     ci = gl.program_id(0).to(gl.int64)
     bh = gl.program_id(1).to(gl.int64)
-    if a is None:
-        ci, bh = ci // HV, bh * HV + ci % HV
     batch, hv = bh // HV, bh % HV
     hk = hv // (HV // H)
-    if indices is not None:
-        batch = gl.load(indices + ci * 2).to(gl.int64)
-        if batch < 0:
-            return
-        local = gl.load(indices + ci * 2 + 1).to(gl.int64)
-        bos = gl.load(cu_seqlens + batch).to(gl.int64)
-        T = gl.load(cu_seqlens + batch + 1).to(gl.int64) - bos
-        # each sequence owns a contiguous [HV, chunks, ...] coefficient region.
-        chunk = (ci - local) * HV + hv * gl.cdiv(T, 32) + local
-        ci = local
-    else:
-        bos = batch * T
-        chunk = bh * gl.cdiv(T, 32) + ci
+    bos = batch * T
+    chunk = bh * gl.cdiv(T, 32) + ci
     nw: gl.constexpr = gl.num_warps()
     mma: gl.constexpr = PPUMMADistributedLayout(version=[2, 0], warps_per_cta=[1, nw], instr_shape=[16, 16])
     a16: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mma, k_width=2)
@@ -90,17 +113,13 @@ def _coefficients_kernel(q, k, beta, gp, scores, a, v, w, u, T, cu_seqlens, indi
     ii = gl.arange(0, 16, layout=gl.SliceLayout(1, mma))
     t0c, t1c = ci * 32 + jj, ci * 32 + 16 + jj
     t0r, t1r = ci * 32 + ii, ci * 32 + 16 + ii
-    # overlap prefill gate reads with Q/K copies and limit live registers during training
-    if a is None:
-        b0i, b1i, g0c, g1c, g0r, g1r = _load_gates(beta, gp, bos, t0r, t1r, t0c, t1c, hv, T, HV)
     async_copy.wait_group(0)
     gl.barrier()
     c0 = gl.zeros((16, 16), gl.float32, layout=mma)
     gram00 = mma_v2(sk0.load(a16), sk0.permute((1, 0)).load(b16), c0)
     gram11 = mma_v2(sk1.load(a16), sk1.permute((1, 0)).load(b16), c0)
     gram10 = mma_v2(sk1.load(a16), sk0.permute((1, 0)).load(b16), c0)
-    if a is not None:
-        b0i, b1i, g0c, g1c, g0r, g1r = _load_gates(beta, gp, bos, t0r, t1r, t0c, t1c, hv, T, HV)
+    b0i, b1i, g0c, g1c, g0r, g1r = _load_gates(beta, gp, bos, t0r, t1r, t0c, t1c, hv, T, HV)
     valid00 = (ii[:, None] >= jj[None, :]) & (t0r[:, None] < T)
     valid10 = (t1r[:, None] < T) & (t0c[None, :] < T)
     valid11 = (ii[:, None] >= jj[None, :]) & (t1r[:, None] < T)
@@ -133,13 +152,12 @@ def _coefficients_kernel(q, k, beta, gp, scores, a, v, w, u, T, cu_seqlens, indi
     gl.store(sp + 16, 0.)
     gl.store(sp + 16 * 32, p10 * d10)
     gl.store(sp + 16 * 32 + 16, p11 * d11)
-    if a is not None:
-        ap0 = a + ((bos + t0r[:, None]) * HV + hv) * 32 + jj[None, :]
-        ap1 = a + ((bos + t1r[:, None]) * HV + hv) * 32 + jj[None, :]
-        gl.store(ap0, a00, mask=t0r[:, None] < T)
-        gl.store(ap0 + 16, 0., mask=t0r[:, None] < T)
-        gl.store(ap1, a10, mask=t1r[:, None] < T)
-        gl.store(ap1 + 16, a11, mask=t1r[:, None] < T)
+    ap0 = a + ((bos + t0r[:, None]) * HV + hv) * 32 + jj[None, :]
+    ap1 = a + ((bos + t1r[:, None]) * HV + hv) * 32 + jj[None, :]
+    gl.store(ap0, a00, mask=t0r[:, None] < T)
+    gl.store(ap0 + 16, 0., mask=t0r[:, None] < T)
+    gl.store(ap1, a10, mask=t1r[:, None] < T)
+    gl.store(ap1 + 16, a11, mask=t1r[:, None] < T)
 
     # accumulate the A10 contribution before A11 to preserve token order
     l00 = gl.convert_layout(a00.to(k.dtype.element_ty), a16)

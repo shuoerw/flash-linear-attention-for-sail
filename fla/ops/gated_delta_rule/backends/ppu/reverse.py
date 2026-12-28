@@ -11,8 +11,6 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.ppu import PPUAIUSharedLayout, PPUMMADistributedLayout
 from triton.experimental.gluon.language.ppu.ppu0015 import aiu, async_copy, mma_v2
 
-from fla.ops.gated_delta_rule.backends.ppu.tuning import gdn_autotune
-
 
 @gluon.jit
 def _prefetch(sq, sk, sw, so, sv, q, k, w, do, dv, ci, hk, hv, slab, T,
@@ -25,22 +23,14 @@ def _prefetch(sq, sk, sw, so, sv, q, k, w, do, dv, ci, hk, hv, slab, T,
     async_copy.commit_group()
 
 
-@triton.heuristics({'HAS_DHT': lambda a: a['dht'] is not None, 'HAS_DH0': lambda a: a['dh0'] is not None})
-@gdn_autotune(
-    configs=[
-        triton.Config({'BV': bv}, num_warps=nw, num_stages=ns)
-        for bv, nw, ns in [(64, 4, 2), (64, 4, 1), (32, 2, 2)]
-    ],
-    key=['B', 'H', 'HV', 'HAS_DHT', 'HAS_DH0'],
-)
 @triton.heuristics({
     'Q_LAYOUT': lambda a: PPUAIUSharedLayout.get_default_for(a['num_warps'], [a['BT'], 128], 16, 2),
     'V_LAYOUT': lambda a: PPUAIUSharedLayout.get_default_for(a['num_warps'], [a['BT'], a['BV']], 16, 2),
 })
-@gluon.jit(do_not_specialize=['T', 'B'])
-def _reverse_kernel(q, k, w, g, dht, dh0, do, dh, dv, dv2, scale, T, B,
+@gluon.jit(do_not_specialize=['T'])
+def _reverse_kernel(q, k, w, g, dht, dh0, do, dh, dv, dv2, scale, T,
                     H: gl.constexpr, HV: gl.constexpr, BT: gl.constexpr, BV: gl.constexpr,
-                    HAS_DHT: gl.constexpr, HAS_DH0: gl.constexpr, Q_LAYOUT: gl.constexpr, V_LAYOUT: gl.constexpr):
+                    Q_LAYOUT: gl.constexpr, V_LAYOUT: gl.constexpr):
     gl.static_assert(128 % BV == 0)
     slab = gl.program_id(0).to(gl.int64)
     bh = gl.program_id(1).to(gl.int64)
@@ -68,7 +58,7 @@ def _reverse_kernel(q, k, w, g, dht, dh0, do, dh, dv, dv2, scale, T, B,
     raw_i = gl.arange(0, BT, layout=gl.SliceLayout(1, loaded))
     nt = gl.cdiv(T, BT)
     state = gl.zeros((BV, 128), gl.float32, layout=mma)
-    if HAS_DHT:
+    if dht is not None:
         state = gl.load(dht + bh * 128 * 128 + kk[None, :] * 128 + vv[:, None]).to(gl.float32)
     q += batch * T * H * 128
     k += batch * T * H * 128
@@ -110,7 +100,7 @@ def _reverse_kernel(q, k, w, g, dht, dh0, do, dh, dv, dv2, scale, T, B,
         wb = sw.load(b16)
         update = mma_v2(va, wb, contribution * scale)
         state = decayed_state + update
-    if HAS_DH0:
+    if dh0 is not None:
         gl.store(dh0 + bh * 128 * 128 + kk[None, :] * 128 + vv[:, None], state)
 
 

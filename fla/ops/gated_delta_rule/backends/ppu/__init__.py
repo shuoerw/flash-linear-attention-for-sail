@@ -51,6 +51,8 @@ class PPUGDNBackend(BaseBackend):
         cp_context=None,
         **kwargs,
     ) -> tuple[bool, str | None]:
+        if torch.is_inference_mode_enabled() or not torch.is_grad_enabled():
+            return False, 'requires gradient recording'
         if q.device.type != 'cuda' or 'M890P' not in torch.cuda.get_device_name(q.device):
             return False, 'requires M890P'
         if os.environ.get('PPU_ENABLE_FP32_MMA') != '1':
@@ -59,8 +61,8 @@ class PPUGDNBackend(BaseBackend):
             return False, 'requires internal Q/K normalization'
         if use_beta_sigmoid_in_kernel or allow_neg_eigval or chunk_indices is not None or cp_context is not None:
             return False, 'requires precomputed beta, internal chunk planning and no context parallelism'
-        if cu_seqlens is None and (cu_seqlens_cpu is not None or state_v_first):
-            return False, 'dense inputs require key-first state and no sequence offsets'
+        if cu_seqlens is not None or cu_seqlens_cpu is not None or state_v_first:
+            return False, 'requires dense inputs and key-first state'
         if set(kwargs) - {'chunk_size', 'use_gate_in_kernel', 'A_log', 'dt_bias'}:
             return False, 'unsupported optional arguments'
         if (kwargs.get('chunk_size', 64) not in (32, 64) or kwargs.get('use_gate_in_kernel', False)
@@ -76,19 +78,12 @@ class PPUGDNBackend(BaseBackend):
         if g.dtype != torch.float32 or beta.dtype != torch.float32:
             return False, 'requires FP32 gates and beta'
         tensors = (q, k, v, g, beta) + (() if initial_state is None else (initial_state,))
+        if not any(x.requires_grad for x in tensors):
+            return False, 'requires a differentiable training input'
         if any(x.device != q.device or not x.is_contiguous() for x in tensors):
             return False, 'requires contiguous tensors on one device'
-        sequences = q.shape[0]
-        if cu_seqlens is not None:
-            if (not isinstance(cu_seqlens, torch.Tensor) or cu_seqlens.device != q.device or cu_seqlens.ndim != 1
-                    or cu_seqlens.numel() < 2 or cu_seqlens.dtype not in (torch.int32, torch.int64)
-                    or not cu_seqlens.is_contiguous() or q.shape[0] != 1):
-                return False, 'requires packed [1, T, H, D] inputs and contiguous device offsets'
-            if torch.is_grad_enabled() and any(x.requires_grad for x in tensors):
-                return False, 'packed gradients use the portable implementation'
-            sequences = cu_seqlens.numel() - 1
         if initial_state is not None and (
-            initial_state.dtype != torch.float32 or initial_state.shape != (sequences, v.shape[2], 128, 128)
+            initial_state.dtype != torch.float32 or initial_state.shape != (q.shape[0], v.shape[2], 128, 128)
         ):
             return False, 'requires FP32 initial state with shape [B, Hv, 128, 128]'
         return True, None
@@ -144,6 +139,4 @@ class PPUGDNBackend(BaseBackend):
             scale=scale,
             initial_state=initial_state,
             output_final_state=output_final_state,
-            cu_seqlens=cu_seqlens,
-            state_v_first=state_v_first,
         )
