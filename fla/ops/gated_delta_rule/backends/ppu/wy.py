@@ -11,7 +11,13 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.ppu import PPUAIUSharedLayout, PPUMMADistributedLayout
 from triton.experimental.gluon.language.ppu.ppu0015 import aiu, async_copy, mma_v2
 
+from fla.ops.gated_delta_rule.backends.ppu.tuning import gdn_autotune
 
+
+@gdn_autotune(
+    configs=[triton.Config({}, num_warps=nw, num_stages=2) for nw in (4, 8)],
+    key=['H', 'HV'],
+)
 @triton.heuristics({
     'X_LAYOUT': lambda a: PPUAIUSharedLayout.get_default_for(a['num_warps'], [32, 128], 16, 2),
     'A_LAYOUT': lambda a: PPUAIUSharedLayout.get_default_for(a['num_warps'], [32, 32], 16, 2),

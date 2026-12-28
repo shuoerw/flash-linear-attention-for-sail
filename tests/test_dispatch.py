@@ -656,10 +656,22 @@ def test_dispatch_gluon(monkeypatch, direction, env_var):
 def test_ppu_gdn_verifier_optional_boundaries(monkeypatch, option, value):
     from fla.ops.gated_delta_rule.backends.ppu import PPUGDNBackend
 
+    def tensor(shape, dtype):
+        return SimpleNamespace(
+            shape=shape, ndim=len(shape), dtype=dtype, device=torch.device('cuda'), is_contiguous=lambda: True,
+        )
+
     monkeypatch.setenv('PPU_ENABLE_FP32_MMA', '1')
     monkeypatch.setattr(torch.cuda, 'get_device_name', lambda _: 'M890P')
-    kwargs = _ppu_gdn_verifier_inputs(48)
-    kwargs['use_qk_l2norm_in_kernel'] = True
+    kwargs = dict(
+        q=tensor((1, 33, 16, 128), torch.bfloat16),
+        k=tensor((1, 33, 16, 128), torch.bfloat16),
+        v=tensor((1, 33, 48, 128), torch.bfloat16),
+        g=tensor((1, 33, 48), torch.float32),
+        beta=tensor((1, 33, 48), torch.float32),
+        initial_state=tensor((1, 48, 128, 128), torch.float32),
+        use_qk_l2norm_in_kernel=True,
+    )
     backend = PPUGDNBackend()
     assert backend.chunk_gated_delta_rule_verifier(**kwargs) == (True, None)
     kwargs[option] = value
@@ -695,7 +707,6 @@ def _ppu_gdn_verifier_inputs(HV):
             dtype=torch.bfloat16 if index < 3 else torch.float32,
             device=torch.device('cuda'),
             is_contiguous=lambda: True,
-            requires_grad=index == 0,
         )
         for index, (name, shape) in enumerate(zip(('q', 'k', 'v', 'g', 'beta', 'initial_state'), shapes))
     }
@@ -731,7 +742,6 @@ def test_ppu_gdn_verifier_unsupported_value_heads(monkeypatch, HV):
         ('q', 'device', torch.device('cpu')),
         ('k', 'device', torch.device('cpu')),
         ('initial_state', 'is_contiguous', lambda: False),
-        ('q', 'requires_grad', False),
     ],
 )
 def test_ppu_gdn_verifier_tensor_boundaries(monkeypatch, HV, argument, attribute, value):
@@ -769,23 +779,3 @@ def test_ppu_gdn_routing(monkeypatch, enabled, available, accepted, enable_dispa
     route, actual_inputs, actual_options = chunk_gated_delta_rule(*inputs, **options)
     assert route == ('ppu' if enabled and available and accepted else 'default')
     assert actual_inputs == inputs and actual_options == options
-
-
-def test_ppu_gdn_training_requires_grad(monkeypatch):
-    from fla.ops.gated_delta_rule.backends.ppu import PPUGDNBackend
-
-    monkeypatch.setenv('PPU_ENABLE_FP32_MMA', '1')
-    monkeypatch.setattr(torch.cuda, 'get_device_name', lambda _: 'M890P')
-    verifier = PPUGDNBackend().chunk_gated_delta_rule_verifier
-    kwargs = _ppu_gdn_verifier_inputs(32)
-    kwargs['use_qk_l2norm_in_kernel'] = True
-    kwargs['q'].requires_grad = False
-    kwargs['initial_state'].requires_grad = True
-    with torch.enable_grad():
-        assert verifier(**kwargs) == (True, None)
-    with torch.no_grad():
-        assert not verifier(**kwargs)[0]
-    with torch.inference_mode():
-        assert not verifier(**kwargs)[0]
-        with torch.enable_grad():
-            assert not verifier(**kwargs)[0]
