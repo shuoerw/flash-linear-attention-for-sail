@@ -18,13 +18,13 @@ def _sum_group(d, p, mask, G: tl.constexpr):
 
 
 @triton.jit
-def _grouped_norm_bwd_kernel(y, rstd, d0, d1, dx, rows, G: tl.constexpr, ADD: tl.constexpr, BT: tl.constexpr):
+def _grouped_norm_bwd_kernel(y, rstd, d0, d1, dx, rows, G: tl.constexpr, BT: tl.constexpr):
     row = tl.program_id(0).to(tl.int64) * BT + tl.arange(0, BT)
     col = tl.arange(0, 128)
     p = row[:, None] * (G * 128) + col[None, :]
-    # Round each group sum and the key-gradient addition before normalization.
+    # round each group sum and the key-gradient addition before normalization.
     grad = _sum_group(d0, p, row[:, None] < rows, G)
-    if ADD:
+    if d1 is not None:
         other = _sum_group(d1, p, row[:, None] < rows, G)
         grad = (grad + other).to(d0.dtype.element_ty).to(tl.float32)
     off = row[:, None] * 128 + col[None, :]

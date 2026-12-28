@@ -10,12 +10,28 @@
       "autotune_key": [16, 32, "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.float32", "torch.float32", "torch.int32", "torch.int32"],
       "config": {"kwargs": {}, "num_warps": 4, "num_stages": 2, "num_ctas": 1}
     },
+    "1f1360310c38a2b40a81657c89634e9b": {
+      "autotune_key": [16, 32, "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.int32", "torch.int32"],
+      "config": {"kwargs": {}, "num_warps": 4, "num_stages": 2, "num_ctas": 1}
+    },
     "d57eb190ae7a36a3bafc61c3c09e4a05": {
       "autotune_key": [16, 48, "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.float32", "torch.float32"],
       "config": {"kwargs": {}, "num_warps": 4, "num_stages": 2, "num_ctas": 1}
     },
     "9b989783716859de46367bb75beca20f": {
       "autotune_key": [16, 48, "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.float32", "torch.float32", "torch.int32", "torch.int32"],
+      "config": {"kwargs": {}, "num_warps": 4, "num_stages": 2, "num_ctas": 1}
+    },
+    "11ab45fc289ae5fefefbdda7c58eda31": {
+      "autotune_key": [16, 48, "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.int32", "torch.int32"],
+      "config": {"kwargs": {}, "num_warps": 4, "num_stages": 2, "num_ctas": 1}
+    },
+    "10e3470232ff5ffcad11cd3c7ee90fc1": {
+      "autotune_key": [16, 32, "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.bfloat16", "torch.bfloat16", "torch.float32"],
+      "config": {"kwargs": {}, "num_warps": 4, "num_stages": 2, "num_ctas": 1}
+    },
+    "c5394d76beac9dc79e2c9e74dfa59942": {
+      "autotune_key": [16, 48, "torch.bfloat16", "torch.bfloat16", "torch.float32", "torch.bfloat16", "torch.bfloat16", "torch.float32"],
       "config": {"kwargs": {}, "num_warps": 4, "num_stages": 2, "num_ctas": 1}
     }
   }

@@ -17,8 +17,7 @@ from fla.ops.gated_delta_rule.backends.ppu.tuning import gdn_autotune
 
 @gluon.jit
 def _row_sum(x, BV: gl.constexpr, layout: gl.constexpr):
-    # Each lane owns four groups of four keys spaced 32 keys apart.
-    # Match the reference reduction order with XOR 16 and 8 locally, then XOR 4, 2 and 1 across lanes.
+    # preserve the reference XOR reduction order within each row
     partial = gl.sum(gl.reshape(x, (BV, 4, 8, 4)), 3)
     partial = gl.sum(gl.sum(gl.reshape(partial, (BV, 2, 2, 8)), 1), 1)
     return gl.convert_layout(gl.sum(partial, 1), gl.SliceLayout(1, layout), assert_trivial=True)
@@ -33,7 +32,7 @@ def _read_normalized(ptr, layout: gl.constexpr):
 
 @gluon.jit
 def _interleave(token, head, capacity, groups: gl.constexpr, HV: gl.constexpr):
-    # Transpose the group and head indices so idle tokens are spread across the grid.
+    # transpose the group and head indices so idle tokens are spread across the grid.
     return token // groups + (head % groups) * (capacity // groups), head // groups + (token % groups) * (HV // groups)
 
 
@@ -66,7 +65,7 @@ def decode_kernel(
     rows = row + gl.arange(0, BV, layout=gl.SliceLayout(1, layout))
     if SINGLE_TOKEN:
         if not INLINE_PADDING:
-            # Slots are already in packed token order. Choose the schedule on each graph replay.
+            # slots are already in packed token order. Choose the schedule on each graph replay.
             capacity = gl.num_programs(0) // (HV * NV)
             active = gl.load(cu + N).to(gl.int64)
             if HV % 4 == 0 and capacity % 4 == 0 and active * 3 <= capacity:
@@ -89,7 +88,7 @@ def decode_kernel(
     cols = gl.arange(0, 128, layout=gl.SliceLayout(0, layout))
     ptr = state + ((slot * HV + hv) * 128 + rows[:, None]) * 128 + cols[None, :]
     if STAGE:
-        # Stage half the state tile during normalization to limit shared memory per program on sparse grids.
+        # stage half the state tile during normalization to limit shared memory per program on sparse grids.
         smem_layout: gl.constexpr = gl.SwizzledSharedLayout(vec=4, per_phase=1, max_phase=8, order=[1, 0])
         buf = gl.allocate_shared_memory(gl.float32, [BV // 2, 128], smem_layout)
         half = row + gl.arange(0, BV // 2, layout=gl.SliceLayout(1, layout))
@@ -132,7 +131,7 @@ def decode_kernel(
 def _sum_keys(x, BV: gl.constexpr, layout: gl.constexpr):
     if layout.threads_per_warp[1] == 8:
         return _row_sum(x, BV, layout)
-    # With 16 lanes per row, fold four-key subtotals 64 keys apart before the cross-lane reduction.
+    # with 16 lanes per row, fold four-key subtotals 64 keys apart before the cross-lane reduction.
     partial = gl.sum(gl.reshape(x, (BV, 32, 4)), 2)
     partial = gl.sum(gl.reshape(partial, (BV, 2, 16)), 1)
     return gl.convert_layout(gl.sum(partial, 1), gl.SliceLayout(1, layout), assert_trivial=True)
@@ -141,7 +140,7 @@ def _sum_keys(x, BV: gl.constexpr, layout: gl.constexpr):
 @gdn_autotune(
     configs=[
         triton.Config({'BV': bv, 'LANES': lanes}, num_warps=nw, num_stages=1)
-        for bv, lanes, nw in [(8, 16, 1), (16, 8, 1), (16, 16, 1), (8, 8, 1), (16, 16, 2)]
+        for bv, lanes, nw in [(8, 16, 1), (16, 8, 1), (16, 16, 1), (8, 8, 1), (16, 16, 2), (4, 16, 1), (4, 8, 1)]
     ],
     key=['N', 'H', 'HV', 'WIDTH'],
 )
@@ -150,28 +149,51 @@ def verify_kernel(
     q, k, v, decay, weight, state, slots, output, scale, checkpoints, scratch_ids,
     N, WIDTH: gl.constexpr, H: gl.constexpr, HV: gl.constexpr, SV: gl.constexpr, BV: gl.constexpr, LANES: gl.constexpr,
 ):
-    pid = gl.program_id(0).to(gl.int64)
-    NV: gl.constexpr = 128 // BV
-    seq = pid // (HV * NV)
-    hv = pid // NV % HV
-    row = pid % NV * BV
+    row = gl.program_id(0) * BV
+    hv = gl.program_id(1)
+    seq = gl.program_id(2)
+    # keep narrow indices on the larger tile to limit register pressure.
+    if WIDTH != 4 or BV == 4:
+        row = row.to(gl.int64)
+        hv = hv.to(gl.int64)
+        seq = seq.to(gl.int64)
     layout: gl.constexpr = gl.BlockedLayout([1, 4], [32 // LANES, LANES], [gl.num_warps(), 1], [1, 0])
     slot = gl.load(slots + seq).to(gl.int64)
     sid = gl.load(scratch_ids + seq).to(gl.int64)
     rows = row + gl.arange(0, BV, layout=gl.SliceLayout(1, layout))
     cols = gl.arange(0, 128, layout=gl.SliceLayout(0, layout))
     ix = (hv * 128 + rows[:, None]) * 128 + cols[None, :]
-    h = gl.load(state + slot * HV * 16384 + ix)
+    if WIDTH == 4:
+        # read the four independent inputs before the state dependency chain.
+        steps = ()
+        for i in gl.static_range(WIDTH):
+            steps += (_read_step(v, decay, weight, (seq * WIDTH + i).to(gl.int64), hv, rows, SV, HV),)
+    h = gl.load(state + slot * HV * 16384 + ix, cache_modifier='.cg')
+    prior = None
     for i in gl.static_range(WIDTH):
         token = seq * WIDTH + i
         pos = (token * H + hv // (HV // H)) * 128
         b_q = gl.load(q + pos + cols)
         b_k = gl.load(k + pos + cols)
-        b_v, b_g, b_beta = _read_step(v, decay, weight, token, hv, rows, SV, HV)
+        if WIDTH == 4:
+            b_v, b_g, b_beta = steps[i]
+        else:
+            b_q *= scale
+            b_v, b_g, b_beta = _read_step(v, decay, weight, token, hv, rows, SV, HV)
         h = h * b_g
         delta = b_beta * (b_v - _sum_keys(h * b_k[None, :], BV, layout))
+        if prior is not None:
+            # the previous projection and the current prediction reduce independently.
+            result = _sum_keys(prior, BV, layout)
+            gl.store(output + ((token - 1) * HV + hv) * 128 + rows, result)
         h = h + delta[:, None] * b_k[None, :]
-        # Issue each checkpoint write before the output reduction. The next step reuses h in registers.
-        gl.store(checkpoints + (sid * WIDTH + i) * HV * 16384 + ix, h, cache_modifier='.cg')
-        result = _sum_keys(h * (b_q * scale)[None, :], BV, layout)
-        gl.store(output + (token * HV + hv) * 128 + rows, result)
+        dst = checkpoints + (sid * WIDTH + i) * HV * 16384 + ix
+        gl.store(dst, h, cache_modifier='.wt' if WIDTH == 4 else '.cg')
+        if WIDTH == 4:
+            prior = h * b_q[None, :]
+        else:
+            result = _sum_keys(h * b_q[None, :], BV, layout)
+            gl.store(output + (token * HV + hv) * 128 + rows, result)
+    if prior is not None:
+        result = _sum_keys(prior, BV, layout)
+        gl.store(output + (((seq + 1) * WIDTH - 1) * HV + hv) * 128 + rows, result)

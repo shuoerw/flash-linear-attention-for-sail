@@ -115,8 +115,7 @@ class PPUGDNBackend(BaseBackend):
     ):
         from fla.ops.gated_delta_rule.backends.ppu.chunk import chunk_gated_delta_rule
 
-        # Dense coefficient and backward kernels use grid Y for batch/head pairs.
-        # Split only the independent batch axis, keeping the full sequence and all heads together.
+        # split only independent batches to keep the training grid within the Y limit
         max_batch = 65535 // v.shape[2]
         if q.shape[0] > max_batch:
             outputs, states = [], []

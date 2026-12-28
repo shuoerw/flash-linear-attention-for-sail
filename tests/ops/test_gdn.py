@@ -1815,12 +1815,161 @@ def _ppu_reference(inputs, h0, final=True, scale=None):
     )
 
 
+@torch.no_grad()
+def test_chunk_ppu_state_span(ppu_gdn):
+    from fla.ops.gated_delta_rule.backends.ppu.chunk import chunk_gated_delta_rule as ppu_chunk
+
+    # Every key satisfies k[0] = k[1] + k[4]. Weak decay exposes drift out of that subspace.
+    T = 8192
+    q = torch.zeros(1, T, 16, 128, device=device, dtype=torch.bfloat16)
+    q[..., 0] = 1
+    k = torch.zeros_like(q)
+    k[..., 7] = 1
+    k[:, 0::32, :, 7] = k[:, 1::32, :, 7] = k[:, 2::32, :, 7] = 0
+    k[:, 0::32, :, :4] = k[:, 2::32, :, :4] = 0.5
+    k[:, 1::32, :, 0] = k[:, 1::32, :, 4:7] = 0.5
+    v = q.new_zeros((1, T, 32, 128))
+    v[:, 0::32] = 1
+    v[:, 2::32] = -1
+    g = F.logsigmoid(torch.full((1, T, 32), 12., device=device))
+    beta = torch.ones_like(g).sigmoid()
+    o, ht = ppu_chunk(q, k, v, g, beta, output_final_state=True)
+    assert torch.isfinite(o).all() and torch.isfinite(ht).all()
+    assert_close('ht', ht[:, :, 0], ht[:, :, 1] + ht[:, :, 4], 0.005)
+
+
+@pytest.mark.parametrize('HV', [32, 48])
+@pytest.mark.parametrize('T', [17, 32])
+@torch.no_grad()
+def test_chunk_ppu_wy_gate_shift(ppu_gdn, HV, T):
+    from fla.ops.gated_delta_rule.backends.ppu import chunk
+
+    # with dW = 0, a uniform shift of all cumulative gates must have zero derivative
+    torch.manual_seed(914)
+    q, k, v, g, beta = _ppu_inputs(2, T, 'weak', HV)
+    q, _, k, _, g = chunk.preprocess(q, k, g)
+    grid = (1, 2 * HV)
+    a = q.new_empty((2, T, HV, 32))
+    chunk._coefficients_kernel[grid](
+        q=q, k=k, beta=beta, gp=g, scores=q.new_empty((2, HV, 1, 32, 32)), a=a, v=v,
+        w=torch.empty_like(v), u=torch.empty_like(v), T=T, cu_seqlens=None, indices=None, H=16, HV=HV,
+    )
+    dg = torch.full_like(g, float('nan'))
+    chunk._wy_bwd_kernel[grid](
+        k=k, v=v, beta=beta, g=g, A=a, dw=torch.zeros_like(v), du=torch.randn_like(v),
+        dk=torch.empty_like(v), dv=torch.empty_like(v), db=torch.empty_like(g), dg=dg,
+        T=T, H=16, HV=HV,
+    )
+    dg = dg.cpu().double()
+    assert dg.isfinite().all() and dg.abs().max() > 0
+    assert (dg.sum(dim=1).abs() <= 2e-6 * dg.abs().sum(dim=1) + 1e-7).all()
+
+
+@pytest.mark.parametrize('HV', [32, 48])
+@pytest.mark.parametrize('num_warps', [1, 2])
+@pytest.mark.parametrize('T', [1, 17, 32, 33, 63, 65])
+@torch.no_grad()
+def test_chunk_ppu_fused_wy(ppu_gdn, HV, num_warps, T):
+    from fla.ops.gated_delta_rule.backends.ppu import chunk
+
+    torch.manual_seed(73)
+    q, k, v, g, beta = _ppu_inputs(2, T, 'weak', HV)
+    q, _, k, _, g = chunk.preprocess(q, k, g)
+    nt = (T + 31) // 32
+    grid = (nt, 2 * HV)
+    scores = q.new_full((2, HV, nt, 32, 32), float('nan'))
+    a = q.new_full((2, T, HV, 32), float('nan'))
+    w, u = torch.full_like(v, float('nan')), torch.full_like(v, float('nan'))
+    chunk._coefficients_kernel.fn[grid](
+        q=q, k=k, beta=beta, gp=g, scores=scores, a=a, v=v, w=w, u=u,
+        T=T, cu_seqlens=None, indices=None, H=16, HV=HV, num_warps=num_warps, num_stages=2,
+    )
+    # backward reconstructs W and U from the saved BF16 inverse
+    expected_w, expected_u = torch.empty_like(w), torch.empty_like(u)
+    chunk._prepare_wy_kernel[(nt * HV, 2)](
+        q=q, k=k, v=v, g=g, beta=beta, A=a, do=torch.randn_like(v),
+        w=expected_w, u=expected_u, dv=torch.empty_like(v), scale=128 ** -0.5,
+        T=T, H=16, HV=HV, num_warps=4, num_stages=2,
+    )
+    for actual, expected in ((w, expected_w), (u, expected_u)):
+        assert torch.isfinite(actual).all()
+        assert torch.equal(actual, expected)
+    assert torch.isfinite(a).all()
+    assert torch.isfinite(scores).all()
+    assert torch.count_nonzero(scores.triu(1)) == 0
+    for start in range(0, T, 32):
+        end = min(start + 32, T)
+        n = end - start
+        # solve (I + L) A = I independently in FP64 on CPU
+        keys = k[:, start:end].cpu().double().transpose(1, 2).repeat_interleave(HV // 16, 1)
+        prefix = g[:, start:end].cpu().double().transpose(1, 2)
+        gain = beta[:, start:end].cpu().double().transpose(1, 2)
+        decay = torch.exp2(prefix[..., :, None] - prefix[..., None, :])
+        lower = ((keys @ keys.transpose(-1, -2)) * decay * gain[..., :, None]).tril(-1)
+        eye = torch.eye(n, dtype=torch.float64).expand_as(lower)
+        expected = torch.linalg.solve_triangular(eye + lower, eye, upper=False)
+        actual = a[:, start:end].cpu().double().transpose(1, 2)
+        torch.testing.assert_close(actual[..., :n], expected, rtol=0.004, atol=2e-6)
+        assert torch.count_nonzero(actual[..., n:]) == 0
+
+
+@pytest.mark.parametrize('HV', [32, 48])
+def test_chunk_ppu_bf16_residual_rounding(ppu_gdn, HV, monkeypatch):
+    from fla.ops.gated_delta_rule.backends.ppu.chunk import chunk_gated_delta_rule as ppu_chunk
+
+    # folding the BF16 products can erase the loss and all input gradients
+    q = torch.zeros(1, 2, 16, 128, device=device, dtype=torch.bfloat16)
+    q[:, 0, :, 4] = q[:, 1, :, 0] = 1
+    k = torch.zeros_like(q)
+    k[:, 0, :, 0] = 1
+    k[:, 1, :, [0, 1, 2, 3, 5]] = k.new_tensor([9, 13, 2, 1, 1]) / 16
+    v = q.new_full((1, 2, HV, 128), 2.)
+    v[:, 1] = -1.5
+    g = F.logsigmoid(torch.zeros(1, 2, HV, device=device))
+    beta = torch.full_like(g, 0.5)
+    inputs = tuple(x.requires_grad_() for x in (q, k, v, g, beta))
+
+    with monkeypatch.context() as m:
+        m.setenv('FLA_PPU_GDN', '0')
+        ref, ref_ht = chunk_gated_delta_rule(*inputs, output_final_state=True, use_qk_l2norm_in_kernel=True)
+        ref_grads = torch.autograd.grad(ref.float().square().sum() / 2, inputs)
+    assert torch.count_nonzero(ref[:, 1]) == ref[:, 1].numel()
+    out, ht = ppu_chunk(*inputs, output_final_state=True)
+    grads = torch.autograd.grad(out.float().square().sum() / 2, inputs)
+    torch.testing.assert_close(out, ref, atol=0, rtol=0)
+    torch.testing.assert_close(ht, ref_ht, atol=0, rtol=0)
+    for grad, expected in zip(grads, ref_grads):
+        assert expected.norm() > 0
+        torch.testing.assert_close(grad, expected, atol=0, rtol=0)
+
+
+@torch.no_grad()
+def test_chunk_ppu_output_cancellation(ppu_gdn):
+    from fla.ops.gated_delta_rule.backends.ppu.chunk import chunk_gated_delta_rule as ppu_chunk
+
+    q = torch.zeros(1, 2, 16, 128, device=device, dtype=torch.bfloat16)
+    q[:, 0, :, 4] = q[:, 1, :, 0] = 1
+    k = torch.zeros_like(q)
+    k[:, 0, :, 0] = 1
+    k[:, 1, :, :4] = 0.5
+    v = q.new_full((1, 2, 48, 128), 2.)
+    v[:, 1] = -1.7421875
+    g = F.logsigmoid(torch.zeros(1, 2, 48, device=device))
+    beta = torch.full_like(g, 0.5)
+    inputs = (q, k, v, g, beta)
+    actual = ppu_chunk(*inputs, output_final_state=True)
+    expected = _ppu_reference(tuple(x.cpu() for x in inputs), None)
+    for name, ref, value in zip(('o', 'ht'), expected, actual):
+        assert torch.isfinite(value).all()
+        assert_close(name, ref, value.float().cpu(), 0.005)
+
+
 @pytest.mark.parametrize('HV', [32, 48])
 @pytest.mark.parametrize(
     ('B', 'T', 'distribution', 'seed', 'zero_state'),
     [
         pytest.param(B, T, distribution, seed, zero, id=f'B{B}-T{T}-{distribution}-seed{seed}-zero{zero}')
-        for B, T, zero in [(1, T, False) for T in (1, 17, 31, 33, 65, 128)] + [(2, 17, False), (2, 33, False)]
+        for B, T, zero in [(1, T, False) for T in (1, 17, 31, 33, 65, 128)] + [(2, 17, False), (2, 33, False), (2, 79, False)]
         for distribution in ('strong', 'weak')
         for seed in (0, 42)
     ] + [
@@ -1966,6 +2115,38 @@ def test_chunk_ppu_inference(ppu_gdn, HV, T, distribution):
 
 
 @pytest.mark.parametrize('HV', [32, 48])
+@pytest.mark.parametrize('T', [31, 32, 33, 64, 65])
+@torch.no_grad()
+def test_chunk_ppu_prefill_rounding(ppu_gdn, HV, T):
+    from fla.ops.gated_delta_rule.backends.ppu.chunk import _forward
+
+    torch.manual_seed(42)
+    inputs = _ppu_inputs(2, T, 'weak', HV)
+    h0 = torch.randn(2, HV, 128, 128, device=device) * 0.02
+    ref = _forward(*inputs, h0, 128 ** -0.5, True, training=True)
+    out, ht, q, qr, k, kr, g, a = _forward(*inputs, h0, 128 ** -0.5, True, training=False)
+    assert qr is None and kr is None and a is None
+    for x, y in zip((out, ht, q, k, g), (ref[0], ref[1], ref[2], ref[4], ref[6])):
+        assert torch.isfinite(x).all()
+        assert torch.equal(x.view(torch.uint8), y.view(torch.uint8))
+
+
+@pytest.mark.parametrize('HV', [32, 48])
+@torch.no_grad()
+def test_chunk_ppu_prefill_tuning(ppu_gdn, monkeypatch, HV):
+    from fla.ops.gated_delta_rule.backends.ppu import chunk, preprocess
+
+    kernels = (preprocess._preprocess_kernel, chunk._coefficients_kernel)
+    tuners = _require_ppu_configs(monkeypatch, kernels)
+    inputs = _ppu_inputs(1, 64, 'weak', HV)
+    cu = torch.tensor([0, 31, 31, 64], dtype=torch.int32, device=device)
+    chunk.chunk_gated_delta_rule(*inputs)
+    chunk.chunk_gated_delta_rule(*inputs, cu_seqlens=cu)
+    for tuner in tuners:
+        assert len(tuner.cache) == 2
+
+
+@pytest.mark.parametrize('HV', [32, 48])
 @pytest.mark.parametrize('num_warps', [4, 8], ids=lambda num_warps: f'warps{num_warps}')
 def test_chunk_ppu_preprocess(ppu_gdn, HV, num_warps):
     from fla.ops.gated_delta_rule.backends.ppu.preprocess import _preprocess_kernel
@@ -2050,6 +2231,18 @@ def test_chunk_ppu_packed(ppu_gdn, HV, monkeypatch, dtype, has_state, final, sta
         assert torch.equal(o[:, start:end], ref)
         if final:
             assert torch.equal(ht[i:i+1], ref_ht.transpose(-1, -2) if state_v_first else ref_ht)
+
+
+@pytest.mark.parametrize('HV', [32, 48])
+@pytest.mark.parametrize('packed', [True, False])
+def test_chunk_ppu_direct_training_layout(ppu_gdn, HV, packed):
+    from fla.ops.gated_delta_rule.backends.ppu import chunk
+
+    inputs = _ppu_inputs(1, 33, 'weak', HV)
+    cu = torch.tensor([0, 16, 33], device=device, dtype=torch.int32) if packed else None
+    h0 = torch.randn(2 if packed else 1, HV, 128, 128, device=device)
+    with pytest.raises(ValueError, match='dense inputs and key-first state'):
+        chunk.chunk_gated_delta_rule(*inputs, initial_state=h0, cu_seqlens=cu, state_v_first=not packed)
 
 
 @pytest.mark.parametrize('HV', [32, 48])
@@ -2432,8 +2625,24 @@ def test_chunk_ppu_packed_plan(ppu_gdn, HV, sequences, dtype):
         assert (output[:, :total] == 1).all()
 
 
+@pytest.mark.parametrize('dtype', [torch.int32, torch.int64])
+def test_chunk_ppu_indexed_scan_order(ppu_gdn, dtype):
+    from fla.ops.gated_delta_rule.backends.ppu.preprocess import prepare_packed
+
+    lengths = [0, 64, 1, 33, 97, 0]
+    cu = torch.tensor([0, *lengths], device=device).cumsum(0, dtype=dtype)
+    order = cu.new_full((len(lengths),), -1)
+    output = torch.empty(1, sum(lengths), 32, 128, device=device, dtype=torch.bfloat16)
+    prepare_packed(cu, output, 10, order)
+    # Rank by chunk count, retaining input order for ties and empty slots.
+    assert order.tolist() == [4, 1, 3, 2, 0, 5]
+
+
 @pytest.mark.parametrize('group_size', [2, 3])
-@pytest.mark.parametrize(('H', 'N', 'width'), [(16, 32, 4), (8, 64, 4), (4, 32, 2), (4, 64, 4), (2, 17, 8)])
+@pytest.mark.parametrize(
+    ('H', 'N', 'width'),
+    [(16, 32, 4), (8, 64, 4), (4, 32, 2), (4, 64, 4), (2, 17, 8), (2, 7, 4), (2, 9, 4), (4, 33, 4)],
+)
 def test_chunk_ppu_indexed_verify(ppu_gdn, group_size, H, N, width):
     _check_ppu_indexed_verify(group_size, H, N, width, torch.int64)
 
@@ -2524,10 +2733,11 @@ def test_chunk_ppu_verify_tuning(ppu_gdn, monkeypatch):
     from fla.ops.gated_delta_rule.backends.ppu.decode import verify_kernel
 
     tuner, = _require_ppu_configs(monkeypatch, [verify_kernel])
-    for requests, lanes in ((32, 8), (64, 16)):
-        _check_ppu_indexed_verify(group_size=2, H=2, N=requests, width=4, slot_dtype=torch.int32)
-        assert tuner.best_config.kwargs['LANES'] == lanes
-    assert len(tuner.cache) == 2
+    cases = ((2, 2, 32, 4), (2, 2, 64, 4), (2, 16, 32, 4), (2, 16, 64, 4), (3, 16, 32, 4), (3, 16, 64, 8))
+    for group_size, heads, requests, bv in cases:
+        _check_ppu_indexed_verify(group_size=group_size, H=heads, N=requests, width=4, slot_dtype=torch.int32)
+        assert tuner.best_config.kwargs == {'BV': bv, 'LANES': 16}
+    assert len(tuner.cache) == len(cases)
 
 
 @pytest.mark.parametrize('HV', [32, 48])

@@ -17,8 +17,9 @@ from triton.experimental.gluon.language.ppu.ppu0015 import aiu, async_copy, mma_
     'S_LAYOUT': lambda a: PPUAIUSharedLayout.get_default_for(a['num_warps'], [128, 128], 16, 2),
 })
 @gluon.jit(do_not_specialize=['T'])
-def _tail_bwd_kernel(q, k, v, g, h, do, dh, dq, dk, dw, dv, dg, scale, T,
-                     H: gl.constexpr, HV: gl.constexpr, X_LAYOUT: gl.constexpr, S_LAYOUT: gl.constexpr):
+def _chunk_bwd_kernel(q, k, v, g, h, do, dh, dq, dk, dw, dv, dg, scale, T,
+                      H: gl.constexpr, HV: gl.constexpr, X_LAYOUT: gl.constexpr, S_LAYOUT: gl.constexpr,
+                      SINGLE_TAIL: gl.constexpr):
     ci = gl.program_id(0).to(gl.int64)
     bh = gl.program_id(1).to(gl.int64)
     batch, hv = bh // HV, bh % HV
@@ -42,43 +43,55 @@ def _tail_bwd_kernel(q, k, v, g, h, do, dh, dq, dk, dw, dv, dg, scale, T,
     aiu.aiu_load(so, do + value_base, [ci * 32, hv * 128], [T, HV * 128])
     aiu.aiu_load(sdv, dv + value_base, [ci * 32, hv * 128], [T, HV * 128])
     async_copy.commit_group()
-    async_copy.wait_group(0)
-    gl.barrier()
-    state_dot = gl.sum(gl.sum(sh.load(mma) * sdh.load(mma), 1), 0)
-    ds = mma_v2(so.load(aa), sv.permute((1, 0)).load(bb), gl.zeros((32, 32), gl.float32, layout=mma))
-    dkb = mma_v2(sv.load(aa), sdh.permute((1, 0)).load(bb), gl.zeros((32, 128), gl.float32, layout=mma))
-    dqb = mma_v2(so.load(aa), sh.permute((1, 0)).load(bb), gl.zeros((32, 128), gl.float32, layout=mma))
-    dwb = mma_v2(sdv.load(aa), sh.permute((1, 0)).load(bb), gl.zeros((32, 128), gl.float32, layout=mma))
-    sr = gl.arange(0, 32, layout=gl.SliceLayout(1, stored)) + ci * 32
-    sc = gl.arange(0, 128, layout=gl.SliceLayout(0, stored))
-    output_offsets = ((batch * T + sr[:, None]) * HV + hv) * 128 + sc[None, :]
-    gl.store(dw + output_offsets, gl.convert_layout(-dwb.to(dw.dtype.element_ty), stored), mask=sr[:, None] < T)
-    gl.barrier()
     sq = gl.allocate_shared_memory(q.dtype.element_ty, [32, 128], X_LAYOUT)
     sk = gl.allocate_shared_memory(k.dtype.element_ty, [32, 128], X_LAYOUT)
     aiu.aiu_load(sq, q + batch * T * H * 128, [ci * 32, hk * 128], [T, H * 128])
     aiu.aiu_load(sk, k + batch * T * H * 128, [ci * 32, hk * 128], [T, H * 128])
     async_copy.commit_group()
-    async_copy.wait_group(0)
-    gl.barrier()
     ir = gl.arange(0, 32, layout=gl.SliceLayout(1, mma))
     ic = gl.arange(0, 32, layout=gl.SliceLayout(0, mma))
     tr, tc = ci * 32 + ir, ci * 32 + ic
     gr = gl.load(g + (batch * T + tr) * HV + hv, mask=tr < T, other=0)
     gc = gl.load(g + (batch * T + tc) * HV + hv, mask=tc < T, other=0)
     last = gl.load(g + (batch * T + gl.minimum(ci * 32 + 32, T) - 1) * HV + hv)
-    dqb = dqb * gl.exp2(gr)[:, None] * scale
-    dkb *= gl.where(tr < T, gl.exp2(last - gr), 0.)[:, None]
+    q_decay = gl.exp2(gr)
+    k_decay = gl.where(tr < T, gl.exp2(last - gr), 0.)
+    # defer the Q/K wait until the state and value products are issued
+    async_copy.wait_group(1)
+    gl.barrier()
+    # the reduction tree must be consistent across all chunks of a one-token-tail sequence
+    if SINGLE_TAIL:
+        state_dot = gl.sum(gl.sum(sh.load(mma) * sdh.load(mma), 1), 0)
+    else:
+        lh: gl.constexpr = gl.BlockedLayout([8, 1], [16, 2], [1, nw], [0, 1])
+        state_dot = gl.sum(sh.permute((1, 0)).load(lh) * sdh.permute((1, 0)).load(lh))
+    dwb = mma_v2(sdv.load(aa), sh.permute((1, 0)).load(bb), gl.zeros((32, 128), gl.float32, layout=mma))
+    sr = gl.arange(0, 32, layout=gl.SliceLayout(1, stored)) + ci * 32
+    sc = gl.arange(0, 128, layout=gl.SliceLayout(0, stored))
+    output_offsets = ((batch * T + sr[:, None]) * HV + hv) * 128 + sc[None, :]
+    gl.store(dw + output_offsets, gl.convert_layout(-dwb.to(dw.dtype.element_ty), stored), mask=sr[:, None] < T)
+    ds = mma_v2(so.load(aa), sv.permute((1, 0)).load(bb), gl.zeros((32, 32), gl.float32, layout=mma))
+    causal = (ir[:, None] >= ic[None, :]) & (tr[:, None] < T) & (tc[None, :] < T)
+    ds = (gl.where(causal, ds * gl.exp2(gl.where(causal, gr[:, None] - gc[None, :], 0.)), 0.) * scale).to(k.dtype.element_ty)
+    dkb = mma_v2(sv.load(aa), sdh.permute((1, 0)).load(bb), gl.zeros((32, 128), gl.float32, layout=mma))
+    dqb = mma_v2(so.load(aa), sh.permute((1, 0)).load(bb), gl.zeros((32, 128), gl.float32, layout=mma))
+    dqb = dqb * q_decay[:, None] * scale
+    dkb *= k_decay[:, None]
+    async_copy.wait_group(0)
+    gl.barrier()
     q_c = sq.load(mma)
     k_c = sk.load(mma)
-    single = T - ci * 32 == 1
+    # the final token has no pairwise gate term when it is alone in a chunk
+    single = SINGLE_TAIL and T - ci * 32 == 1
     if single:
         dg_single = gl.sum(dqb * q_c, 1) + state_dot * gl.exp2(last)
     else:
         dg_single = gl.zeros((32,), gl.float32, layout=gl.SliceLayout(1, mma))
-    dg_last = state_dot * gl.exp2(last) + gl.sum(gl.sum(dkb * k_c, 1), 0)
-    causal = (ir[:, None] >= ic[None, :]) & (tr[:, None] < T) & (tc[None, :] < T)
-    ds = (gl.where(causal, ds * gl.exp2(gl.where(causal, gr[:, None] - gc[None, :], 0.)), 0.) * scale).to(k.dtype.element_ty)
+    if SINGLE_TAIL:
+        key_dot = gl.sum(gl.sum(dkb * k_c, 1), 0)
+    else:
+        key_dot = gl.sum(dkb * k_c)
+    dg_last = state_dot * gl.exp2(last) + key_dot
     dqb = mma_v2(gl.convert_layout(ds, aa), sk.load(bb), dqb)
     dkb = mma_v2(gl.convert_layout(ds.permute((1, 0)), aa), sq.load(bb), dkb)
     dg_b = gl.sum(dqb * q_c, 1) - gl.sum(dkb * k_c, 1)

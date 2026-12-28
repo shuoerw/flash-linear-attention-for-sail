@@ -25,7 +25,7 @@ def _overlaps_pool(state, x):
         return False
     size = x.nbytes
     if not x.is_contiguous():
-        # Only token-strided projections can reach this point. Include the gaps between tokens.
+        # only token-strided projections can reach this point. Include the gaps between tokens.
         size = ((x.shape[1] - 1) * x.stride(1) + x.shape[2] * x.shape[3]) * x.element_size()
     return x.data_ptr() < state.data_ptr() + state.nbytes and state.data_ptr() < x.data_ptr() + size
 
@@ -94,7 +94,7 @@ def prefill_inplace(q, k, v, g, beta, state, state_indices, cu_seqlens, *, scale
             h0=state,
             scale=128 ** -0.5 if scale is None else scale,
             final=True,
-            save_a=False,
+            training=False,
             cu_seqlens=cu_seqlens,
             state_indices=state_indices,
             state_v_first=state_v_first,
@@ -108,58 +108,95 @@ def _prepare_decode_kernel(
     q, k, g, beta, A_log, dt_bias, qn, kn, decay, weight,
     SQ: tl.constexpr, SK: tl.constexpr, H: tl.constexpr, HV: tl.constexpr,
     cu=None, slots=None, scratch_ids=None, status=None, pool_size=None, scratch_size=None,
-    N=None, W: tl.constexpr = 0, BLOCK: tl.constexpr = 0,
+    N=None, W: tl.constexpr = 0, BLOCK: tl.constexpr = 0, scale=None, ROWS: tl.constexpr = 1,
+    CHECK: tl.constexpr = 1,
 ):
     pid = tl.program_id(0).to(tl.int64)
     if W > 0:
-        # Other programs touch only token-major inputs, so they never dereference unchecked slots.
-        if pid == 0:
-            i = tl.arange(0, BLOCK)
+        # other programs touch only token-major inputs, so they never dereference unchecked slots.
+        if pid < BLOCK // CHECK:
+            i = pid * CHECK + tl.arange(0, CHECK)
             active = i < N
             src = tl.load(slots + i, active, -1)
             dst = tl.load(scratch_ids + i, active, -1)
             off = tl.load(cu + i, active, 0)
             end = tl.load(cu + N)
             valid = (src >= 0) & (src < pool_size) & (dst >= 0) & (dst < scratch_size) & (off == i * W)
-            same = (src[:, None] == src[None, :]) | (dst[:, None] == dst[None, :])
-            dup = tl.max((same & (i[:, None] < i[None, :])).to(tl.int32), 1)
-            ok = tl.min((~active | (valid & (dup == 0))).to(tl.int32), 0)
-            tl.store(status, ok & (end == N * W))
+            # compare each row with later requests, including those in other validation tiles.
+            j = tl.arange(0, BLOCK)
+            all_src = tl.load(slots + j, j < N, -1)
+            all_dst = tl.load(scratch_ids + j, j < N, -1)
+            same = (src[:, None] == all_src[None, :]) | (dst[:, None] == all_dst[None, :])
+            duplicate = same & (i[:, None] < j[None, :]) & active[:, None]
+            unique = tl.max(duplicate.to(tl.int32)) == 0
+            ok = unique & (end == N * W) & (tl.min((~active | valid).to(tl.int32), 0) != 0)
+            if status is None:
+                tl.device_assert(ok, "invalid verification offsets or state/checkpoint indices")
+            else:
+                tl.store(status, ok.to(tl.int32))
             return
-        pid = pid - 1
-    token, head = pid // H, pid % H
+        pid = pid - BLOCK // CHECK
+    if W == 4:
+        # four steps and an even head count give a whole number of eight-row tiles.
+        tiles = N * W * H // ROWS
+        if pid >= tiles:
+            pos = (pid - tiles) * 128 + tl.arange(0, 128)
+            hv = pos % HV
+            mask = pos < N * W * HV
+            raw = tl.load(g + pos, mask, 0.).to(tl.float32) + tl.load(dt_bias + hv).to(tl.float32)
+            tl.store(decay + pos, exp(-exp(tl.load(A_log + hv)) * softplus(raw)), mask)
+            tl.store(weight + pos, tl.sigmoid(tl.load(beta + pos, mask, 0.).to(tl.float32)), mask)
+            return
+    rows = pid * ROWS + tl.arange(0, ROWS)
+    token, head = rows // H, rows % H
     cols = tl.arange(0, 128)
-    b_q = tl.load(q + token * SQ + head * 128 + cols).to(tl.float32)
-    b_k = tl.load(k + token * SK + head * 128 + cols).to(tl.float32)
-    tl.store(qn + pid * 128 + cols, b_q / tl.sqrt(tl.sum(b_q * b_q) + 1e-6))
-    tl.store(kn + pid * 128 + cols, b_k / tl.sqrt(tl.sum(b_k * b_k) + 1e-6))
+    offsets = head[:, None] * 128 + cols[None, :]
+    b_q = tl.load(q + token[:, None] * SQ + offsets).to(tl.float32)
+    b_k = tl.load(k + token[:, None] * SK + offsets).to(tl.float32)
+    qval = b_q / tl.sqrt(tl.sum(b_q * b_q, 1)[:, None] + 1e-6)
+    kval = b_k / tl.sqrt(tl.sum(b_k * b_k, 1)[:, None] + 1e-6)
+    if W == 4:
+        qval *= scale
+    dst = rows[:, None] * 128 + cols[None, :]
+    tl.store(qn + dst, qval)
+    tl.store(kn + dst, kval)
+    if W == 4:
+        return
     G: tl.constexpr = HV // H
     for i in tl.static_range(G):
         hv = head * G + i
-        pos = pid * G + i
+        pos = rows * G + i
         raw = tl.load(g + pos).to(tl.float32) + tl.load(dt_bias + hv).to(tl.float32)
         tl.store(decay + pos, exp(-exp(tl.load(A_log + hv)) * softplus(raw)))
         tl.store(weight + pos, tl.sigmoid(tl.load(beta + pos).to(tl.float32)))
 
 
-def _prepare_verify(q, k, g, beta, A_log, dt_bias, cu, slots, scratch_ids, pool_size, scratch_size, width):
+def _prepare_verify(q, k, g, beta, A_log, dt_bias, cu, slots, scratch_ids, pool_size, scratch_size, width, scale):
     n = len(slots)
     h = q.shape[2]
     qn = torch.empty(q.shape, dtype=torch.float32, device=q.device)
     kn = torch.empty_like(qn)
     decay = torch.empty_like(g, dtype=torch.float32)
     weight = torch.empty_like(decay)
-    status = torch.empty((), device=q.device, dtype=torch.int32)
-    _prepare_decode_kernel[(1 + q.shape[1] * h,)](
+    capturing = torch.cuda.is_current_stream_capturing()
+    inline_check = capturing and width == 4
+    block = max(16, triton.next_power_of_2(n))
+    check = 8 if inline_check else block
+    status = None if inline_check else torch.empty((), device=q.device, dtype=torch.int32)
+    rows = 8 if width == 4 else 1
+    gate_tiles = triton.cdiv(g.numel(), 128) if width == 4 else 0
+    # force device assertions on for captured Verify-4, independently of TRITON_DEBUG.
+    _prepare_decode_kernel[(block // check + q.shape[1] * h // rows + gate_tiles,)](
         q, k, g, beta, A_log, dt_bias, qn, kn, decay, weight, q.stride(1), k.stride(1), h, g.shape[2],
-        cu, slots, scratch_ids, status, pool_size, scratch_size, n, width, max(16, triton.next_power_of_2(n)),
-        num_warps=1,
+        cu, slots, scratch_ids, status, pool_size, scratch_size, n, width, block,
+        scale=scale, ROWS=rows, CHECK=check, num_warps=rows, debug=inline_check,
     )
-    message = 'expected uniform verification offsets and unique, in-range state and checkpoint indices'
-    if torch.cuda.is_current_stream_capturing():
-        torch._assert_async(status, message)
-    elif not status.item():
-        raise ValueError(message)
+    if status is not None:
+        message = 'expected uniform verification offsets and unique, in-range state and checkpoint indices'
+        if capturing:
+            torch._assert_async(status, message)
+        elif not status.item():
+            raise ValueError(message)
     return qn, kn, decay, weight
 
 
@@ -181,10 +218,10 @@ def _verify_linear(q, k, v, g, beta, A_log, dt_bias, state, state_indices, cu_se
     if any(_overlaps_pool(checkpoints, x) for x in inputs):
         raise ValueError('checkpoint storage must be disjoint from state and inputs')
     qn, kn, decay, weight = _prepare_verify(
-        q, k, g, beta, A_log, dt_bias, cu_seqlens, state_indices, scratch_ids, len(state), len(checkpoints), width,
+        q, k, g, beta, A_log, dt_bias, cu_seqlens, state_indices, scratch_ids, len(state), len(checkpoints), width, scale,
     )
     output = torch.empty(v.shape, dtype=v.dtype, device=v.device)
-    verify_kernel[lambda meta: (n * hv * (128 // meta['BV']),)](
+    verify_kernel[lambda meta: (128 // meta['BV'], hv, n)](
         qn, kn, v, decay, weight, state, state_indices, output, scale,
         checkpoints, scratch_ids, n, width, q.shape[2], hv, v.stride(1),
     )
@@ -233,7 +270,7 @@ def decode_inplace(
             from fla.ops.gated_delta_rule.backends.ppu.decode import decode_kernel
 
             slots = token_slots if single_token else state_indices
-            # Smaller tiles increase parallelism. Wide direct loads avoid reserving shared memory on large sparse grids.
+            # smaller tiles increase parallelism. Wide direct loads avoid reserving shared memory on large sparse grids.
             bv = 16 if single_token and len(slots) > 512 else 8
             if inline_padding and len(slots) * HV <= 384:
                 bv = 4
